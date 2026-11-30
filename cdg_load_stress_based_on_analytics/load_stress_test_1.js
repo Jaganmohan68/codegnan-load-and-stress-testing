@@ -1,19 +1,20 @@
-// codegnan-load-test.js
-
+//   k6 run load_stress_test_1.js
 
 import http from 'k6/http';
-import { check, sleep } from 'k6';
+import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 
 // ---------- Configuration ----------
-const BASE_URL = 'https://staging.codegnan.com';
-const VU_COUNT = 25;
-const DURATION = '1m';
-const DURATION_SEC = 60;
-const SEND_INTERVAL_SEC = DURATION_SEC / VU_COUNT;   // 2.4s between requests
+const BASE_URL ='https://staging.codegnan.com';
+const VU_COUNT = Number(__ENV.VUS || 100);            // 100 VUs = 100 requests, all parallel
+const DURATION = __ENV.DURATION || '1m';              // max run time
 const REQUEST_TIMEOUT = __ENV.TIMEOUT || '30s';
 const P95_LIMIT_MS = 1000;
 const FAIL_RATE_LIMIT = 0.01;
+
+// Manual browser / mobile check results (set from command line, or fill in the sheet later)
+const DESKTOP_LOAD = __ENV.DESKTOP_LOAD || 'Manual';
+const MOBILE_LOAD  = __ENV.MOBILE_LOAD  || 'Manual';
 
 const ENDPOINTS = [
   { slug: 'home',               path: '/' },
@@ -39,6 +40,7 @@ function buildThresholds() {
   };
   for (const ep of ENDPOINTS) {
     const s = `endpoint:${ep.slug}`;
+    t[`http_reqs{${s}}`]         = ['count>=0'];
     t[`http_req_duration{${s}}`] = [`p(95)<${P95_LIMIT_MS}`];
     t[`http_req_failed{${s}}`]   = [`rate<${FAIL_RATE_LIMIT}`];
     t[`checks{${s}}`]            = ['rate>0.99'];
@@ -49,10 +51,10 @@ function buildThresholds() {
 }
 
 // ---------- Options ----------
-// Each of the 25 VUs runs exactly ONE iteration: sleep, then one request.
+// Each VU runs exactly ONE iteration. No sleep: all VUs fire at the same time.
 export const options = {
   scenarios: {
-    one_request_per_vu: {
+    parallel_one_request_per_vu: {
       executor: 'per-vu-iterations',
       vus: VU_COUNT,
       iterations: 1,
@@ -66,13 +68,7 @@ export const options = {
 // ---------- Test logic ----------
 export default function () {
   const vu = __VU;
-
-  // Spread the 25 requests evenly across the minute:
-  // VU1 -> 0s, VU2 -> 2.4s, VU3 -> 4.8s, ... VU25 -> 57.6s
-  sleep((vu - 1) * SEND_INTERVAL_SEC);
-
-  const idx = (vu - 1) % ENDPOINTS.length;          // VU1->ep1, VU2->ep2, ..., VU5->ep1
-  const ep = ENDPOINTS[idx];
+  const ep = ENDPOINTS[(vu - 1) % ENDPOINTS.length];   // VU1->home, VU2->job-acc, ..., VU5->home
   // VUs 1-4 desktop, 5-8 mobile, 9-12 desktop, ... so every endpoint gets both
   const device = Math.floor((vu - 1) / ENDPOINTS.length) % 2 === 0 ? 'desktop' : 'mobile';
 
@@ -87,14 +83,14 @@ export default function () {
   });
 
   // ---- Per-request status printed to the terminal ----
-  const statusText = res.status === 0 ? 'FAILED' : `${res.status} ${res.status_text || ''}`.trim();
+  const statusText = res.status === 0 ? 'FAILED' : (res.status_text || String(res.status));
   const errorPart = res.error ? ` | ERROR: ${res.error}` : '';
   console.log(`VU${vu} | ${ep.slug} | ${device} | ${statusText} | ${res.timings.duration.toFixed(0)} ms${errorPart}`);
 
   check(res, {
     'status is 200': (r) => r.status === 200,
     'body is HTML': (r) => typeof r.body === 'string' && r.body.indexOf('<html') !== -1,
-    'response < 3s': (r) => r.timings.duration < P95_LIMIT_MS,
+    [`response < ${P95_LIMIT_MS} ms`]: (r) => r.timings.duration < P95_LIMIT_MS,
   }, { endpoint: ep.slug, device: device });
 
   if (res.status === 504) {
@@ -125,18 +121,14 @@ export function handleSummary(data) {
       return s && s.values ? s.values[key] : null;
     };
 
-    const assignedVUs = VU_LIST.filter((vu) => (vu - 1) % ENDPOINTS.length === i).length;
+    const assignedCount = VU_LIST.filter((vu) => (vu - 1) % ENDPOINTS.length === i).length;
     const actual = val('http_reqs', 'count') ?? 0;
-    const expected = assignedVUs;                    // exactly 1 request per VU
     const failedCount = val('http_req_failed', 'passes') ?? 0;
     const failedRate = val('http_req_failed', 'rate') ?? 0;
     const checkPass = val('checks', 'rate');
     const e504 = val('http_504', 'count') ?? 0;
     const timeouts = val('client_timeouts', 'count') ?? 0;
     const p95 = val('http_req_duration', 'p(95)');
-
-    const desktopLoad = (m[`http_reqs{endpoint:${ep.slug},device:desktop}`]?.values?.count ?? 0) > 0;
-    const mobileLoad  = (m[`http_reqs{endpoint:${ep.slug},device:mobile}`]?.values?.count ?? 0) > 0;
 
     const thresholdsOk = [
       `http_req_duration{endpoint:${ep.slug}}`,
@@ -146,23 +138,16 @@ export function handleSummary(data) {
       `client_timeouts{endpoint:${ep.slug}}`,
     ].every(thOk);
 
-    const pageOk =
-      actual === expected &&
-      (p95 ?? Infinity) < P95_LIMIT_MS &&
-      failedRate < FAIL_RATE_LIMIT &&
-      e504 === 0 &&
-      timeouts === 0;
-
     return {
-      'Stage': 'S1 - Paced (1 req / 2.4s)',
+      'Stage': `S1 - Parallel (${VU_COUNT} req at once)`,
       'Date': today,
-      'Virtual Users': assignedVUs,
-      'Duration (min)': 1,
-      'Requests per VU': assignedVUs ? f(actual / assignedVUs, 0) : '0',
-      'Endpoint': ep.path,
-      'Expected Requests': expected,
+      'Virtual Users': assignedCount,
+      'Duration (min)': DURATION_MIN(),
+      'Endpoints': ep.path,
+      'Expected Requests': assignedCount,
       'Actual Requests': actual,
-      'Request Count Check': actual === expected ? 'PASS' : 'FAIL',
+      'Passed Requests': actual - failedCount,
+      'Request Count Check': actual === assignedCount ? 'PASS' : 'FAIL',
       'Failed Requests': failedCount,
       'Failed Rate': pct(failedRate),
       'Check Pass Rate': pct(checkPass),
@@ -170,31 +155,44 @@ export function handleSummary(data) {
       'Client Timeouts': timeouts,
       'Avg (ms)': f(val('http_req_duration', 'avg')),
       'Median (ms)': f(val('http_req_duration', 'med')),
+      'Max (ms)': f(val('http_req_duration', 'max')),
       'p90 (ms)': f(val('http_req_duration', 'p(90)')),
       'p95 (ms)': f(p95),
       'p99 (ms)': f(val('http_req_duration', 'p(99)')),
-      'Max (ms)': f(val('http_req_duration', 'max')),
       'Threshold Status (info only)': thresholdsOk ? 'PASS' : 'BREACHED',
-      'Desktop Browser Load (Yes/No)': desktopLoad ? 'Yes' : 'No',
-      'Mobile Load (Yes/No)': mobileLoad ? 'Yes' : 'No',
-      'Result (Page Load)': pageOk ? 'PASS' : 'FAIL',
+      'Desktop Browser Load (Yes/No)': DESKTOP_LOAD,
+      'Mobile Load (Yes/No)': MOBILE_LOAD,
     };
   });
 
+  function DURATION_MIN() {
+    const mm = /^(\d+)(s|m)$/.exec(DURATION);
+    if (!mm) return DURATION;
+    return mm[2] === 'm' ? Number(mm[1]) : Number(mm[1]) / 60;
+  }
+
   let stdout = '\n==================== CODEGNAN LOAD TEST REPORT ====================\n';
   for (const r of rows) {
-    stdout += `\n[${r['Endpoint']}]\n`;
+    stdout += `\n[${r['Endpoints']}]\n`;
     for (const [k, v] of Object.entries(r)) {
-      if (k !== 'Endpoint') stdout += `  ${k.padEnd(32)}: ${v}\n`;
+      if (k !== 'Endpoints') stdout += `  ${k.padEnd(32)}: ${v}\n`;
     }
   }
-  stdout += `\nTotal requests: ${rows.reduce((s, r) => s + r['Actual Requests'], 0)} (expected ${VU_COUNT})\n`;
+  const totalActual = rows.reduce((s, r) => s + r['Actual Requests'], 0);
+  const totalPassed = rows.reduce((s, r) => s + r['Passed Requests'], 0);
+  stdout += `\nTotal requests: ${totalActual} (expected ${VU_COUNT})\n`;
+  stdout += `Total passed: ${totalPassed} of ${totalActual}\n`;
 
-  const header = Object.keys(rows[0]).join(',');
-  const csv = [header, ...rows.map((r) => Object.values(r).map((v) => `"${v}"`).join(','))].join('\n');
+  const header = Object.keys(rows[0]).join('\t');
+  const tsv = [header, ...rows.map((r) => Object.values(r).join('\t'))].join('\n');
+  const csv = [
+    Object.keys(rows[0]).join(','),
+    ...rows.map((r) => Object.values(r).map((v) => `"${v}"`).join(',')),
+  ].join('\n');
 
   return {
     stdout,
+    'codegnan-load-report.tsv': tsv,
     'codegnan-load-report.csv': csv,
     'codegnan-load-report.json': JSON.stringify(rows, null, 2),
   };

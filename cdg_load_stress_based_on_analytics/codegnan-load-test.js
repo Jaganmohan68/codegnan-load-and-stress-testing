@@ -1,16 +1,25 @@
-// codegnan-load-test.js
-// Run: k6 run -e BASE_URL=https://staging.codegnan.com codegnan-load-test.js
+// 1 min, 100 requests:  k6 run codegnan-load-test.js
+// 2 min, 100 requests:  k6 run -e DURATION=2m codegnan-load-test.js
 
 import http from 'k6/http';
-import { check } from 'k6';
+import { check, sleep } from 'k6';
 import { Counter } from 'k6/metrics';
+
+// ---------- Helper: "1m", "2m", "90s" -> seconds ----------
+function parseDurationSec(d) {
+  const m = /^(\d+)(s|m)$/.exec(d);
+  if (!m) throw new Error(`Invalid DURATION "${d}". Use formats like 30s, 1m, 2m`);
+  return Number(m[1]) * (m[2] === 'm' ? 60 : 1);
+}
 
 // ---------- Configuration ----------
 const BASE_URL = 'https://staging.codegnan.com';
-const VU_COUNT = 25;
-const DURATION = '1m';
+const VU_COUNT = Number(__ENV.VUS || 100);             // 100 VUs = 100 requests
+const DURATION = __ENV.DURATION || '1m';
+const DURATION_SEC = parseDurationSec(DURATION);
+const SEND_INTERVAL_SEC = DURATION_SEC / VU_COUNT;     // 1m/100 -> 0.6s, 2m/100 -> 1.2s
 const REQUEST_TIMEOUT = __ENV.TIMEOUT || '30s';
-const P95_LIMIT_MS = 3000;
+const P95_LIMIT_MS = 1000;
 const FAIL_RATE_LIMIT = 0.01;
 
 const ENDPOINTS = [
@@ -37,6 +46,7 @@ function buildThresholds() {
   };
   for (const ep of ENDPOINTS) {
     const s = `endpoint:${ep.slug}`;
+    t[`http_reqs{${s}}`]         = ['count>=0'];
     t[`http_req_duration{${s}}`] = [`p(95)<${P95_LIMIT_MS}`];
     t[`http_req_failed{${s}}`]   = [`rate<${FAIL_RATE_LIMIT}`];
     t[`checks{${s}}`]            = ['rate>0.99'];
@@ -47,15 +57,14 @@ function buildThresholds() {
 }
 
 // ---------- Options ----------
-// per-vu-iterations: each of the 25 VUs runs exactly ONE iteration (one request),
-// then stops. Total = 25 requests, all within a 1-minute max window.
+// Each VU runs ONE iteration. VU n starts at (n-1) x SEND_INTERVAL_SEC.
 export const options = {
   scenarios: {
     one_request_per_vu: {
       executor: 'per-vu-iterations',
       vus: VU_COUNT,
       iterations: 1,
-      maxDuration: DURATION,
+      maxDuration: `${DURATION_SEC + 60}s`,            // extra 60s so the last VU is never cut
     },
   },
   summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
@@ -65,8 +74,11 @@ export const options = {
 // ---------- Test logic ----------
 export default function () {
   const vu = __VU;
-  const idx = (vu - 1) % ENDPOINTS.length;          // VU1->ep1, VU2->ep2, ..., VU5->ep1
-  const ep = ENDPOINTS[idx];
+
+  // Spread the requests evenly across the duration
+  sleep((vu - 1) * SEND_INTERVAL_SEC);
+
+  const ep = ENDPOINTS[(vu - 1) % ENDPOINTS.length];   // VU1->home, VU2->job-acc, ..., VU5->home
   // VUs 1-4 desktop, 5-8 mobile, 9-12 desktop, ... so every endpoint gets both
   const device = Math.floor((vu - 1) / ENDPOINTS.length) % 2 === 0 ? 'desktop' : 'mobile';
 
@@ -80,10 +92,15 @@ export default function () {
     timeout: REQUEST_TIMEOUT,
   });
 
+  // ---- Per-request status printed to the terminal ----
+  const statusText = res.status === 0 ? 'FAILED' : `${res.status} ${res.status_text || ''}`.trim();
+  const errorPart = res.error ? ` | ERROR: ${res.error}` : '';
+  console.log(`VU${vu} | ${ep.slug} | ${device} | ${statusText} | ${res.timings.duration.toFixed(0)} ms${errorPart}`);
+
   check(res, {
     'status is 200': (r) => r.status === 200,
     'body is HTML': (r) => typeof r.body === 'string' && r.body.indexOf('<html') !== -1,
-    'response < 3s': (r) => r.timings.duration < P95_LIMIT_MS,
+    [`response < ${P95_LIMIT_MS} ms`]: (r) => r.timings.duration < P95_LIMIT_MS,
   }, { endpoint: ep.slug, device: device });
 
   if (res.status === 504) {
@@ -92,7 +109,6 @@ export default function () {
   if (res.status === 0 && /timeout|deadline/i.test(res.error || '')) {
     clientTimeouts.add(1, { endpoint: ep.slug, device: device });
   }
-  // No sleep, no loop: the VU finishes after this one request.
 }
 
 // ---------- Report ----------
@@ -115,9 +131,9 @@ export function handleSummary(data) {
       return s && s.values ? s.values[key] : null;
     };
 
-    const assignedVUs = VU_LIST.filter((vu) => (vu - 1) % ENDPOINTS.length === i).length;
+    const assigned = VU_LIST.filter((vu) => (vu - 1) % ENDPOINTS.length === i);
+    const assignedCount = assigned.length;
     const actual = val('http_reqs', 'count') ?? 0;
-    const expected = assignedVUs;                    // exactly 1 request per VU
     const failedCount = val('http_req_failed', 'passes') ?? 0;
     const failedRate = val('http_req_failed', 'rate') ?? 0;
     const checkPass = val('checks', 'rate');
@@ -125,8 +141,9 @@ export function handleSummary(data) {
     const timeouts = val('client_timeouts', 'count') ?? 0;
     const p95 = val('http_req_duration', 'p(95)');
 
-    const desktopLoad = (m[`http_reqs{endpoint:${ep.slug},device:desktop}`]?.values?.count ?? 0) > 0;
-    const mobileLoad  = (m[`http_reqs{endpoint:${ep.slug},device:mobile}`]?.values?.count ?? 0) > 0;
+    const devices = assigned.map((vu) => (Math.floor((vu - 1) / ENDPOINTS.length) % 2 === 0 ? 'desktop' : 'mobile'));
+    const desktopLoad = devices.includes('desktop');
+    const mobileLoad = devices.includes('mobile');
 
     const thresholdsOk = [
       `http_req_duration{endpoint:${ep.slug}}`,
@@ -137,22 +154,22 @@ export function handleSummary(data) {
     ].every(thOk);
 
     const pageOk =
-      actual === expected &&
+      actual === assignedCount &&
       (p95 ?? Infinity) < P95_LIMIT_MS &&
       failedRate < FAIL_RATE_LIMIT &&
       e504 === 0 &&
       timeouts === 0;
 
     return {
-      'Stage': 'S1 - Single burst',
+      'Stage': `S1 - Paced (${VU_COUNT} req / ${DURATION}, every ${SEND_INTERVAL_SEC.toFixed(1)}s)`,
       'Date': today,
-      'Virtual Users': assignedVUs,
-      'Duration (min)': 1,
-      'Requests per VU': assignedVUs ? f(actual / assignedVUs, 0) : '0',
+      'Virtual Users': assignedCount,
+      'Duration (min)': DURATION_SEC / 60,
+      'Requests per VU': assignedCount ? f(actual / assignedCount, 0) : '0',
       'Endpoint': ep.path,
-      'Expected Requests': expected,
+      'Expected Requests': assignedCount,
       'Actual Requests': actual,
-      'Request Count Check': actual === expected ? 'PASS' : 'FAIL',
+      'Request Count Check': actual === assignedCount ? 'PASS' : 'FAIL',
       'Failed Requests': failedCount,
       'Failed Rate': pct(failedRate),
       'Check Pass Rate': pct(checkPass),
